@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Geofencing Map Starter – Leaflet + Draw + Turf</title>
+  <!-- Leaflet CSS -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <!-- Leaflet Draw CSS -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css"
+  />
+  <style>
+    html, body { height: 100%; margin: 0; }
+    #app { display: grid; grid-template-rows: auto 1fr; height: 100%; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 14px; background: #0f172a; color: white; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial, sans-serif;
+      box-shadow: 0 2px 10px rgba(0,0,0,.15);
+    }
+    header .actions { display: flex; gap: 8px; align-items: center; }
+    header button, header select, header input[type="file"] {
+      border: 1px solid #374151; background: #111827; color: #e5e7eb; border-radius: 10px; padding: 6px 10px; font-size: 14px;
+    }
+    header .legend { display: flex; gap: 14px; align-items: center; font-size: 14px; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 999px; background: #0b1220; border: 1px solid #263044; }
+    .dot { width: 10px; height: 10px; border-radius: 999px; display: inline-block; }
+    #map { width: 100%; height: 100%; }
+    #toast { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); background: #111827; color: #fff; padding: 10px 14px; border-radius: 12px; box-shadow: 0 10px 20px rgba(0,0,0,.25); display: none; z-index: 9999; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <div class="legend">
+        <strong>Geofencing Map</strong>
+        <span class="badge"><span class="dot" style="background:#2ecc71"></span>Low</span>
+        <span class="badge"><span class="dot" style="background:#f1c40f"></span>Medium</span>
+        <span class="badge"><span class="dot" style="background:#e74c3c"></span>High</span>
+      </div>
+      <div class="actions">
+        <label>Severity:
+          <select id="severity">
+            <option value="low">Low</option>
+            <option value="medium" selected>Medium</option>
+            <option value="high">High</option>
+          </select>
+        </label>
+        <button id="exportBtn">Export JSON</button>
+        <input id="importInput" type="file" accept="application/json" />
+        <button id="clearBtn">Clear Zones</button>
+      </div>
+    </header>
+    <div id="map"></div>
+  </div>
+  <div id="toast"></div>
+
+  <!-- Libraries -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+  <script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script>
+
+  <script>
+    // -------------------- Config --------------------
+    const DEFAULT_CENTER = [28.6139, 77.2090]; // New Delhi as a reasonable default
+    const STORAGE_KEY = 'geofence_zones_v1';
+
+    const severityColor = (sev) => ({
+      low: '#2ecc71',
+      medium: '#f1c40f',
+      high: '#e74c3c'
+    })[sev] || '#3498db';
+
+    const styleFor = (sev) => ({
+      color: severityColor(sev),
+      weight: 2,
+      fillColor: severityColor(sev),
+      fillOpacity: 0.25
+    });
+
+    function toast(msg, ms = 2200) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => (el.style.display = 'none'), ms);
+    }
+
+    // -------------------- Map Setup --------------------
+    const map = L.map('map').setView(DEFAULT_CENTER, 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 20,
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+
+    const drawnItems = new L.FeatureGroup();
+    map.addLayer(drawnItems);
+
+    const drawControl = new L.Control.Draw({
+      position: 'topleft',
+      draw: {
+        polygon: { allowIntersection: false, showArea: true },
+        circle: { shapeOptions: { weight: 2 } },
+        polyline: false,
+        rectangle: false,
+        marker: false,
+        circlemarker: false
+      },
+      edit: { featureGroup: drawnItems }
+    });
+    map.addControl(drawControl);
+
+    // -------------------- Zone Store --------------------
+    /**
+     * Zone schema
+     * { id, name?, severity: 'low'|'medium'|'high', type: 'polygon'|'circle',
+     *   geometry: GeoJSON geometry (Polygon for polygon, Point for circle center),
+     *   radius?: meters (for circle)
+     * }
+     */
+    const Zones = {
+      list: [],
+      layerIndex: new Map(), // leaflet layer id -> zone id
+      byId(id) { return this.list.find(z => z.id === id); },
+      nextId() { return 'z_' + Date.now() + '_' + Math.random().toString(36).slice(2,7); },
+      save() { localStorage.setItem(STORAGE_KEY, JSON.stringify(this.list)); },
+      load() {
+        try {
+          const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+          if (Array.isArray(raw)) this.list = raw; else this.list = [];
+        } catch { this.list = []; }
+      },
+      clear() { this.list = []; this.save(); }
+    };
+
+    // -------------------- Helpers --------------------
+    function turfPolygonFor(zone) {
+      if (zone.type === 'polygon') {
+        return { type: 'Feature', properties: zone.properties || {}, geometry: zone.geometry };
+      }
+      // circle -> build polygon approximation using center + radius
+      const [lng, lat] = zone.geometry.coordinates; // GeoJSON point order is [lng, lat]
+      const km = (zone.radius || 0) / 1000;
+      const poly = turf.circle([lng, lat], km, { steps: 64, units: 'kilometers' });
+      return poly; // Feature<Polygon>
+    }
+
+    function addZoneLayer(zone) {
+      let layer;
+      if (zone.type === 'polygon') {
+        const coordsLatLng = zone.geometry.coordinates[0].map(([lng, lat]) => [lat, lng]);
+        layer = L.polygon(coordsLatLng, styleFor(zone.severity));
+      } else if (zone.type === 'circle') {
+        const [lng, lat] = zone.geometry.coordinates;
+        layer = L.circle([lat, lng], { radius: zone.radius, ...styleFor(zone.severity) });
+      }
+      if (!layer) return;
+
+      layer.bindPopup(`<b>Severity:</b> ${zone.severity.toUpperCase()}<br/><small>${zone.id}</small>`);
+      drawnItems.addLayer(layer);
+      Zones.layerIndex.set(layer._leaflet_id, zone.id);
+      return layer;
+    }
+
+    function rebuildLayersFromStore() {
+      drawnItems.clearLayers();
+      Zones.layerIndex.clear();
+      Zones.list.forEach(addZoneLayer);
+    }
+
+    // -------------------- Draw Events --------------------
+    map.on(L.Draw.Event.CREATED, (e) => {
+      const layer = e.layer;
+      const sev = document.getElementById('severity').value;
+      let zone;
+
+      if (e.layerType === 'polygon') {
+        const gj = layer.toGeoJSON();
+        zone = {
+          id: Zones.nextId(),
+          severity: sev,
+          type: 'polygon',
+          geometry: gj.geometry
+        };
+      } else if (e.layerType === 'circle') {
+        const center = layer.getLatLng();
+        zone = {
+          id: Zones.nextId(),
+          severity: sev,
+          type: 'circle',
+          geometry: { type: 'Point', coordinates: [center.lng, center.lat] },
+          radius: layer.getRadius()
+        };
+      }
+
+      if (!zone) return;
+      Zones.list.push(zone);
+      Zones.save();
+
+      // apply style & add
+      layer.setStyle && layer.setStyle(styleFor(zone.severity));
+      layer.bindPopup(`<b>Severity:</b> ${zone.severity.toUpperCase()}<br/><small>${zone.id}</small>`);
+      drawnItems.addLayer(layer);
+      Zones.layerIndex.set(layer._leaflet_id, zone.id);
+    });
+
+    map.on('draw:edited', (e) => {
+      e.layers.eachLayer((layer) => {
+        const zid = Zones.layerIndex.get(layer._leaflet_id);
+        if (!zid) return;
+        const z = Zones.byId(zid);
+        if (!z) return;
+
+        if (layer instanceof L.Circle) {
+          const c = layer.getLatLng();
+          z.type = 'circle';
+          z.geometry = { type: 'Point', coordinates: [c.lng, c.lat] };
+          z.radius = layer.getRadius();
+        } else if (layer instanceof L.Polygon) {
+          const gj = layer.toGeoJSON();
+          z.type = 'polygon';
+          z.geometry = gj.geometry;
+          delete z.radius;
+        }
+      });
+      Zones.save();
+    });
+
+    map.on('draw:deleted', (e) => {
+      const idsToDelete = [];
+      e.layers.eachLayer((layer) => {
+        const zid = Zones.layerIndex.get(layer._leaflet_id);
+        if (zid) idsToDelete.push(zid);
+      });
+      Zones.list = Zones.list.filter(z => !idsToDelete.includes(z.id));
+      Zones.save();
+      // rebuild index
+      rebuildLayersFromStore();
+    });
+
+    // -------------------- Import / Export / Clear --------------------
+    document.getElementById('exportBtn').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(Zones.list, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'zones.json'; a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById('importInput').addEventListener('change', (ev) => {
+      const file = ev.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const arr = JSON.parse(reader.result);
+          if (Array.isArray(arr)) {
+            Zones.list = arr; Zones.save(); rebuildLayersFromStore(); toast('Imported zones');
+          } else {
+            alert('Invalid JSON format');
+          }
+        } catch (err) {
+          alert('Failed to parse JSON');
+        }
+      };
+      reader.readAsText(file);
+      ev.target.value = '';
+    });
+
+    document.getElementById('clearBtn').addEventListener('click', () => {
+      if (!confirm('Remove ALL zones?')) return;
+      Zones.clear();
+      rebuildLayersFromStore();
+    });
+
+    // -------------------- Geolocation & Geofencing --------------------
+    let userMarker = null, userAccuracyCircle = null;
+
+    function updateUserLocation(lat, lng, accuracy) {
+      if (!userMarker) {
+        userMarker = L.marker([lat, lng]).addTo(map).bindPopup('You are here');
+      } else {
+        userMarker.setLatLng([lat, lng]);
+      }
+      if (!userAccuracyCircle) {
+        userAccuracyCircle = L.circle([lat, lng], { radius: accuracy || 25, color: '#2563eb', fillColor: '#2563eb', fillOpacity: 0.15 }).addTo(map);
+      } else {
+        userAccuracyCircle.setLatLng([lat, lng]);
+        userAccuracyCircle.setRadius(accuracy || 25);
+      }
+
+      // Check geofencing (point-in-polygon)
+      const pt = turf.point([lng, lat]);
+      const inside = [];
+      for (const z of Zones.list) {
+        const poly = turfPolygonFor(z);
+        if (turf.booleanPointInPolygon(pt, poly)) inside.push(z);
+      }
+      if (inside.length) {
+        // highest severity first
+        const sevRank = { high: 3, medium: 2, low: 1 };
+        inside.sort((a,b) => (sevRank[b.severity]||0) - (sevRank[a.severity]||0));
+        toast(`⚠️ You are inside a ${inside[0].severity.toUpperCase()} risk zone`);
+      }
+    }
+
+    if ('geolocation' in navigator) {
+      navigator.geolocation.watchPosition(
+        (pos) => {
+          const { latitude, longitude, accuracy } = pos.coords;
+          updateUserLocation(latitude, longitude, accuracy);
+        },
+        (err) => console.warn('Geolocation error:', err.message),
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+      );
+    } else {
+      console.warn('Geolocation not supported');
+    }
+
+    // -------------------- Initial Load --------------------
+    Zones.load();
+    rebuildLayersFromStore();
+
+    // If no zones yet, add a demo one for guidance
+    if (!Zones.list.length) {
+      const demo = {
+        id: Zones.nextId(),
+        severity: 'high',
+        type: 'polygon',
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[[77.195,28.625],[77.225,28.625],[77.225,28.605],[77.195,28.605],[77.195,28.625]]]
+        }
+      };
+      Zones.list.push(demo); Zones.save(); rebuildLayersFromStore();
+      toast('Demo red zone added — draw your own and Export/Import as needed');
+    }
+
+    // -------------------- Backend Wiring (Optional) --------------------
+    // Replace localStorage with your API calls when ready:
+    // async function fetchZonesFromServer() {
+    //   const res = await fetch('/api/zones');
+    //   Zones.list = await res.json();
+    //   Zones.save(); rebuildLayersFromStore();
+    // }
+    // async function syncZonesToServer() {
+    //   await fetch('/api/zones', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Zones.list) });
+    // }
+  </script>
+</body>
+</html>
